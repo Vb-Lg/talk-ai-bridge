@@ -1,0 +1,546 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hanyixuanten/talk-ai-bridge/internal/config"
+	"github.com/hanyixuanten/talk-ai-bridge/internal/llm"
+	"github.com/hanyixuanten/talk-ai-bridge/internal/talk"
+)
+
+const testSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// fakeTalkRecords is an in-memory Nextcloud Talk that verifies bot signatures.
+type fakeTalkRecords struct {
+	mu        sync.Mutex
+	secret    string
+	posts     []postedMessage
+	reactions []string
+	server    *httptest.Server
+}
+
+type postedMessage struct {
+	Token   string
+	Message string
+	ReplyTo string
+	Silent  bool
+	Signed  bool
+}
+
+func newFakeTalk(t *testing.T) *fakeTalkRecords {
+	t.Helper()
+	f := &fakeTalkRecords{secret: testSecret}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		signed := talk.Sign(f.secret, r.Header.Get(talk.HeaderBotRandom), body) == r.Header.Get(talk.HeaderBotSignature)
+		if r.Header.Get("OCS-APIRequest") != "true" {
+			signed = false
+		}
+
+		f.mu.Lock()
+		switch {
+		case strings.Contains(r.URL.Path, "/reaction/"):
+			f.reactions = append(f.reactions, r.Method+" "+string(body))
+		case strings.HasSuffix(r.URL.Path, "/message"):
+			var payload struct {
+				Message string `json:"message"`
+				ReplyTo string `json:"replyTo"`
+				Silent  bool   `json:"silent"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			f.posts = append(f.posts, postedMessage{
+				Token:   tokenFromPath(r.URL.Path),
+				Message: payload.Message,
+				ReplyTo: payload.ReplyTo,
+				Silent:  payload.Silent,
+				Signed:  signed,
+			})
+		}
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"ocs":{"meta":{"status":"ok","statuscode":201,"message":"OK"},"data":{}}}`)
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func tokenFromPath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if part == "bot" && i+1 < len(parts) {
+			return parts[i+1]
+		}
+	}
+	return ""
+}
+
+func (f *fakeTalkRecords) messages() []postedMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]postedMessage, len(f.posts))
+	copy(out, f.posts)
+	return out
+}
+
+func (f *fakeTalkRecords) waitForPosts(t *testing.T, count int) []postedMessage {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if posts := f.messages(); len(posts) >= count {
+			return posts
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d messages, got %d: %+v", count, len(f.messages()), f.messages())
+	return nil
+}
+
+// fakeModel records requests and returns a canned answer.
+type fakeModel struct {
+	mu       sync.Mutex
+	requests []llm.Request
+	answer   string
+	err      error
+}
+
+func (f *fakeModel) Name() string { return "fake/model" }
+
+func (f *fakeModel) Chat(_ context.Context, req llm.Request) (llm.Reply, error) {
+	f.mu.Lock()
+	f.requests = append(f.requests, req)
+	f.mu.Unlock()
+	if f.err != nil {
+		return llm.Reply{}, f.err
+	}
+	return llm.Reply{Text: f.answer, Model: "fake", Usage: llm.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}}, nil
+}
+
+func (f *fakeModel) lastRequest() (llm.Request, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.requests) == 0 {
+		return llm.Request{}, false
+	}
+	return f.requests[len(f.requests)-1], true
+}
+
+type fixture struct {
+	server *httptest.Server
+	cfg    *config.Config
+	model  *fakeModel
+	talk   *fakeTalkRecords
+	srv    *Server
+}
+
+func newFixture(t *testing.T, model *fakeModel, tweak func(*config.Config)) *fixture {
+	t.Helper()
+	fake := newFakeTalk(t)
+
+	cfg := &config.Config{
+		Listen:        ":0",
+		Secret:        testSecret,
+		BotName:       "AI",
+		BotID:         "bots/bot-test",
+		TalkBaseURL:   fake.server.URL,
+		Provider:      "openai",
+		Model:         "test-model",
+		APIKey:        "test-key",
+		Temperature:   0.7,
+		MaxTokens:     100,
+		Trigger:       config.TriggerMention,
+		Prefix:        "!ai",
+		Scope:         config.ScopeRoom,
+		Turns:         4,
+		TTL:           time.Minute,
+		Workers:       1,
+		Timeout:       3 * time.Second,
+		MaxInputChars: 1000,
+		MaxReplyChars: 30000,
+		LogLevel:      "error",
+		LogFormat:     "json",
+	}
+	if tweak != nil {
+		tweak(cfg)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("invalid test configuration: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	srv := New(cfg, model, talk.NewClient(fake.server.URL, testSecret), logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go srv.Start(ctx)
+	t.Cleanup(cancel)
+
+	httpServer := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpServer.Close)
+
+	return &fixture{server: httpServer, cfg: cfg, model: model, talk: fake, srv: srv}
+}
+
+// deliver posts a signed webhook and returns the HTTP status.
+func (f *fixture) deliver(t *testing.T, body []byte) int {
+	t.Helper()
+	return f.deliverWith(t, body, func(h http.Header) {})
+}
+
+func (f *fixture) deliverWith(t *testing.T, body []byte, tweak func(http.Header)) int {
+	t.Helper()
+	nonce, err := talk.NewRandom()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, f.server.URL+"/webhook", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(talk.HeaderRandom, nonce)
+	req.Header.Set(talk.HeaderSignature, talk.Sign(testSecret, nonce, body))
+	req.Header.Set(talk.HeaderBackend, f.talk.server.URL)
+	if tweak != nil {
+		tweak(req.Header)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+func messagePayload(token, messageID, actorID, actorName, text string, mentioned bool) []byte {
+	content := map[string]any{"message": text}
+	if mentioned {
+		content["parameters"] = map[string]any{
+			"mention-bot1": map[string]any{"type": "bot", "id": "bots/bot-test", "name": "AI"},
+		}
+	}
+	encoded, _ := json.Marshal(content)
+	payload := map[string]any{
+		"type":   "Create",
+		"actor":  map[string]any{"type": "Person", "id": actorID, "name": actorName},
+		"object": map[string]any{"type": "Note", "id": messageID, "name": "message", "content": string(encoded), "mediaType": "text/markdown"},
+		"target": map[string]any{"type": "Collection", "id": token, "name": "Test room"},
+	}
+	body, _ := json.Marshal(payload)
+	return body
+}
+
+func TestMentionTriggersAnswer(t *testing.T) {
+	model := &fakeModel{answer: "**hello** from the model"}
+	f := newFixture(t, model, nil)
+
+	status := f.deliver(t, messagePayload("tok1", "1567", "users/ada", "Ada Lovelace", "{mention-bot1} what is Go?", true))
+	if status != http.StatusOK {
+		t.Fatalf("webhook status = %d", status)
+	}
+
+	posts := f.talk.waitForPosts(t, 1)
+	post := posts[0]
+	if post.Message != "**hello** from the model" {
+		t.Fatalf("posted %q", post.Message)
+	}
+	if post.Token != "tok1" {
+		t.Fatalf("token = %q", post.Token)
+	}
+	if post.ReplyTo != "1567" {
+		t.Fatalf("replyTo = %q, want the triggering message", post.ReplyTo)
+	}
+	if !post.Signed {
+		t.Fatal("answer was not signed correctly")
+	}
+
+	request, ok := model.lastRequest()
+	if !ok {
+		t.Fatal("the model was not called")
+	}
+	if len(request.Messages) != 1 {
+		t.Fatalf("expected one user turn, got %d", len(request.Messages))
+	}
+	if got := request.Messages[0].Content; got != "Ada Lovelace: what is Go?" {
+		t.Fatalf("prompt = %q", got)
+	}
+	if !strings.Contains(request.System, "Test room") {
+		t.Fatalf("system prompt lacks the room name: %q", request.System)
+	}
+}
+
+func TestUnmentionedMessageIsIgnored(t *testing.T) {
+	model := &fakeModel{answer: "should not appear"}
+	f := newFixture(t, model, nil)
+
+	if status := f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "just chatting", false)); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if posts := f.talk.messages(); len(posts) != 0 {
+		t.Fatalf("unexpected answer: %+v", posts)
+	}
+	if snapshot := f.srv.Stats(); snapshot.Ignored != 1 || snapshot.Queued != 0 {
+		t.Fatalf("unexpected stats: %+v", snapshot)
+	}
+}
+
+func TestMessageFromBotIsIgnored(t *testing.T) {
+	model := &fakeModel{answer: "loop"}
+	f := newFixture(t, model, nil)
+
+	body := messagePayload("tok1", "1", "bots/bot-other", "Other bot", "{mention-bot1} ping", true)
+	if status := f.deliver(t, body); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if posts := f.talk.messages(); len(posts) != 0 {
+		t.Fatalf("bot-to-bot answer: %+v", posts)
+	}
+}
+
+func TestInvalidSignatureIsRejected(t *testing.T) {
+	model := &fakeModel{answer: "nope"}
+	f := newFixture(t, model, nil)
+
+	body := messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} hi", true)
+	status := f.deliverWith(t, body, func(h http.Header) {
+		h.Set(talk.HeaderSignature, strings.Repeat("a", 64))
+	})
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", status)
+	}
+	if len(f.talk.messages()) != 0 {
+		t.Fatal("an unsigned request must not produce a message")
+	}
+}
+
+func TestDuplicateWebhookAnswersOnce(t *testing.T) {
+	model := &fakeModel{answer: "once"}
+	f := newFixture(t, model, nil)
+
+	body := messagePayload("tok1", "42", "users/ada", "Ada", "{mention-bot1} hi", true)
+	f.deliver(t, body)
+	f.talk.waitForPosts(t, 1)
+	f.deliver(t, body)
+	time.Sleep(150 * time.Millisecond)
+
+	if posts := f.talk.messages(); len(posts) != 1 {
+		t.Fatalf("duplicate produced %d answers", len(posts))
+	}
+}
+
+func TestHistoryIsReusedForFollowUps(t *testing.T) {
+	model := &fakeModel{answer: "first"}
+	f := newFixture(t, model, nil)
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} my name is Ada", true))
+	f.talk.waitForPosts(t, 1)
+
+	model.mu.Lock()
+	model.answer = "second"
+	model.mu.Unlock()
+
+	f.deliver(t, messagePayload("tok1", "2", "users/ada", "Ada", "{mention-bot1} what is my name?", true))
+	f.talk.waitForPosts(t, 2)
+
+	request, _ := model.lastRequest()
+	if len(request.Messages) < 3 {
+		t.Fatalf("history was not replayed, got %d messages", len(request.Messages))
+	}
+	if request.Messages[0].Role != llm.RoleUser || request.Messages[1].Role != llm.RoleAssistant {
+		t.Fatalf("unexpected history roles: %+v", request.Messages)
+	}
+	if !strings.Contains(request.Messages[2].Content, "what is my name") {
+		t.Fatalf("last turn = %q", request.Messages[2].Content)
+	}
+}
+
+func TestUserScopeKeepsSeparateHistories(t *testing.T) {
+	model := &fakeModel{answer: "ok"}
+	f := newFixture(t, model, func(c *config.Config) { c.Scope = config.ScopeUser })
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} one", true))
+	f.talk.waitForPosts(t, 1)
+	f.deliver(t, messagePayload("tok1", "2", "users/bob", "Bob", "{mention-bot1} two", true))
+	f.talk.waitForPosts(t, 2)
+
+	request, _ := model.lastRequest()
+	if len(request.Messages) != 1 {
+		t.Fatalf("a different speaker must start a fresh conversation, got %d turns", len(request.Messages))
+	}
+	if request.Messages[0].Content != "two" {
+		t.Fatalf("user scope must not attribute speakers: %q", request.Messages[0].Content)
+	}
+}
+
+func TestPrefixTrigger(t *testing.T) {
+	model := &fakeModel{answer: "prefixed"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerPrefix })
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "hello everyone", false))
+	time.Sleep(100 * time.Millisecond)
+	if len(f.talk.messages()) != 0 {
+		t.Fatal("a message without the prefix must be ignored")
+	}
+
+	f.deliver(t, messagePayload("tok1", "2", "users/ada", "Ada", "!ai summarise this", false))
+	f.talk.waitForPosts(t, 1)
+
+	request, _ := model.lastRequest()
+	if request.Messages[0].Content != "Ada: summarise this" {
+		t.Fatalf("prefix was not stripped: %q", request.Messages[0].Content)
+	}
+}
+
+func TestAllTriggerAnswersEverything(t *testing.T) {
+	model := &fakeModel{answer: "always"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerAll })
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "no mention at all", false))
+	f.talk.waitForPosts(t, 1)
+}
+
+func TestLongAnswerIsSplit(t *testing.T) {
+	f := newFixture(t, &fakeModel{}, func(c *config.Config) { c.MaxReplyChars = 50 })
+	long := strings.Repeat("word ", 40)
+	f.model.mu.Lock()
+	f.model.answer = long
+	f.model.mu.Unlock()
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} talk a lot", true))
+	posts := f.talk.waitForPosts(t, 2)
+
+	if posts[0].ReplyTo != "1" {
+		t.Fatalf("only the first chunk should be a reply, got %q", posts[0].ReplyTo)
+	}
+	if posts[1].ReplyTo != "" {
+		t.Fatalf("follow-up chunk must not be a reply, got %q", posts[1].ReplyTo)
+	}
+	for _, post := range posts {
+		if len([]rune(post.Message)) > 50 {
+			t.Fatalf("chunk too long: %d", len([]rune(post.Message)))
+		}
+	}
+}
+
+func TestModelFailureIsReportedInChat(t *testing.T) {
+	model := &fakeModel{err: fmt.Errorf("provider answered 500: upstream down")}
+	f := newFixture(t, model, nil)
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} hi", true))
+	posts := f.talk.waitForPosts(t, 1)
+
+	if !strings.Contains(posts[0].Message, "upstream down") {
+		t.Fatalf("failure notice = %q", posts[0].Message)
+	}
+	if snapshot := f.srv.Stats(); snapshot.LLMErrors != 1 || snapshot.Answers != 0 {
+		t.Fatalf("unexpected stats: %+v", snapshot)
+	}
+	// A failed turn must not be remembered.
+	if request, ok := model.lastRequest(); !ok || len(request.Messages) != 1 {
+		t.Fatalf("unexpected follow-up state: %+v", request)
+	}
+}
+
+func TestGreetingOnJoin(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "x"}, func(c *config.Config) { c.Greeting = "Hello, I am the AI bot." })
+
+	body := []byte(`{"type":"Join","actor":{"type":"Application","id":"bots/bot-test","name":"AI"},"object":{"type":"Collection","id":"tok9","name":"Room"}}`)
+	if status := f.deliver(t, body); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	posts := f.talk.waitForPosts(t, 1)
+	if posts[0].Message != "Hello, I am the AI bot." || posts[0].Token != "tok9" {
+		t.Fatalf("greeting = %+v", posts[0])
+	}
+	if !posts[0].Silent {
+		t.Fatal("greeting should not notify the room")
+	}
+}
+
+func TestAckReactionIsAddedAndRemoved(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "done"}, func(c *config.Config) { c.AckReaction = "👀" })
+
+	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "{mention-bot1} hi", true))
+	f.talk.waitForPosts(t, 1)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.talk.mu.Lock()
+		got := len(f.talk.reactions)
+		f.talk.mu.Unlock()
+		if got >= 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.talk.mu.Lock()
+	defer f.talk.mu.Unlock()
+	t.Fatalf("expected add and remove reaction, got %v", f.talk.reactions)
+}
+
+func TestInvalidJSONIsRejected(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "x"}, nil)
+	if status := f.deliver(t, []byte(`{"type":`)); status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", status)
+	}
+}
+
+func TestHealthEndpoints(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "x"}, nil)
+	for _, path := range []string{"/healthz", "/readyz"} {
+		resp, err := http.Get(f.server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d", path, resp.StatusCode)
+		}
+	}
+
+	resp, err := http.Get(f.server.URL + "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var snapshot Snapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snapshot); err != nil {
+		t.Fatalf("stats are not valid JSON: %v", err)
+	}
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "x"}, nil)
+	resp, err := http.Post(f.server.URL+"/healthz", "text/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz should accept any method, got %d", resp.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, f.server.URL+"/webhook", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /webhook status = %d, want 405", resp.StatusCode)
+	}
+}

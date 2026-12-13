@@ -1,0 +1,18 @@
+# Build output
+/bin/
+/dist/
+coverage.out
+
+# Local configuration and secrets
+.env
+.env.local
+*.env.local
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Go test binaries
+*.test

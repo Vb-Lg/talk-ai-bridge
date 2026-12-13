@@ -1,0 +1,41 @@
+[Unit]
+Description=talk-ai-bridge - Nextcloud Talk to LLM bridge
+Documentation=https://github.com/hanyixuanten/talk-ai-bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ntbot
+Group=ntbot
+EnvironmentFile=/etc/ntbot/env
+ExecStart=/usr/local/bin/ntbot serve
+Restart=on-failure
+RestartSec=3
+# Give in-flight answers a chance to be posted on shutdown.
+TimeoutStopSec=30
+
+# Hardening: the bridge needs nothing but outbound HTTP(S) and one socket.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
