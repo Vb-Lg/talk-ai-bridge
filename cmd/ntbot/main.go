@@ -135,13 +135,7 @@ func serve(args []string, getenv func(string) string) error {
 			"provider", cfg.Provider,
 			"model", cfg.Model,
 			"trigger", cfg.Trigger,
-			"bot_name", cfg.BotName,
-			"bot_id", cfg.BotID,
 			"version", version)
-		if cfg.Trigger == config.TriggerMention && cfg.BotName == "" && cfg.BotID == "" {
-			logger.Warn("mention trigger without a bot name: every bot mention will be answered. " +
-				"Set NC_TALK_BOT_NAME to the name registered with occ talk:bot:install for exact matching")
-		}
 		errCh <- httpServer.ListenAndServe()
 	}()
 

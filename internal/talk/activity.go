@@ -214,39 +214,6 @@ func SameActor(a, b string) bool {
 	return a != "" && b != "" && strings.EqualFold(a, b)
 }
 
-// maxMentionTokens bounds how many whitespace separated tokens a mention may
-// span. A client can render "@deepseek-flash" as one token or "@DeepSeek Flash"
-// as two, whatever the configured spelling is.
-func maxMentionTokens(name string) int {
-	n := len(strings.Fields(name)) + 2
-	if n < 3 {
-		n = 3
-	}
-	if n > 8 {
-		n = 8
-	}
-	return n
-}
-
-// NormalizeName folds a display name for comparison: "DeepSeek Flash",
-// "deepseek-flash" and "DeepSeek_Flash" all become "deepseekflash". Talk lets
-// an administrator pick any spelling and clients may echo it differently.
-func NormalizeName(name string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(name) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-// SameName compares two display names ignoring case, spaces and punctuation.
-func SameName(a, b string) bool {
-	na, nb := NormalizeName(a), NormalizeName(b)
-	return na != "" && na == nb
-}
-
 // MentionsName reports whether the expanded text contains "@name" as a whole
 // word. Talk renders mentions as "@Display Name", which is the only signal
 // available when a client sends a typed rather than a picked mention.
@@ -260,7 +227,7 @@ func MentionsName(text, name string) bool {
 	for offset := 0; ; {
 		idx := strings.Index(lowerText[offset:], lowerNeedle)
 		if idx < 0 {
-			break
+			return false
 		}
 		end := offset + idx + len(lowerNeedle)
 		if end >= len(lowerText) || !isWordRune(rune(lowerText[end])) {
@@ -268,25 +235,6 @@ func MentionsName(text, name string) bool {
 		}
 		offset = end
 	}
-
-	// Fall back to a normalised comparison of the @tokens, so a typed
-	// "@deepseek-flash" still matches a bot displayed as "DeepSeek Flash".
-	want := NormalizeName(name)
-	tokens := strings.Fields(text)
-	width := maxMentionTokens(name)
-	for i, token := range tokens {
-		if !strings.HasPrefix(token, "@") {
-			continue
-		}
-		for k := 1; k <= width && i+k <= len(tokens); k++ {
-			candidate := strings.TrimPrefix(strings.Join(tokens[i:i+k], " "), "@")
-			candidate = strings.TrimRight(candidate, " ,.!?;:'\")]")
-			if NormalizeName(candidate) == want {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func isWordRune(r rune) bool {
@@ -294,56 +242,24 @@ func isWordRune(r rune) bool {
 }
 
 // StripMentions removes leading or trailing "@name" occurrences so the model
-// does not see addressing noise as part of the prompt. Comparison uses
-// NormalizeName, so "@deepseek-flash" is stripped for a bot displayed as
-// "DeepSeek Flash".
+// does not see addressing noise as part of the prompt.
 func StripMentions(text, name string) string {
-	text = strings.Join(strings.Fields(text), " ")
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return text
+		return strings.TrimSpace(text)
 	}
-	want := NormalizeName(name)
-	if want == "" {
-		return text
-	}
-	width := maxMentionTokens(name)
-
-	matches := func(tokens []string) bool {
-		if len(tokens) == 0 || !strings.HasPrefix(tokens[0], "@") {
-			return false
-		}
-		candidate := strings.TrimPrefix(strings.Join(tokens, " "), "@")
-		candidate = strings.TrimRight(candidate, " ,.!?;:'\")]")
-		return NormalizeName(candidate) == want
-	}
-
+	needle := "@" + name
 	for {
-		tokens := strings.Fields(text)
-		if len(tokens) == 0 {
-			return ""
-		}
-
-		stripped := false
-		for k := min(width, len(tokens)); k >= 1; k-- {
-			if matches(tokens[:k]) {
-				text = strings.Join(tokens[k:], " ")
-				stripped = true
-				break
-			}
-		}
-		if stripped {
-			continue
-		}
-		for k := min(width, len(tokens)); k >= 1; k-- {
-			if matches(tokens[len(tokens)-k:]) {
-				text = strings.Join(tokens[:len(tokens)-k], " ")
-				stripped = true
-				break
-			}
-		}
-		if !stripped {
-			return text
+		trimmed := strings.TrimSpace(text)
+		lower := strings.ToLower(trimmed)
+		lowerNeedle := strings.ToLower(needle)
+		switch {
+		case strings.HasPrefix(lower, lowerNeedle):
+			text = trimmed[len(needle):]
+		case strings.HasSuffix(lower, lowerNeedle):
+			text = trimmed[:len(trimmed)-len(needle)]
+		default:
+			return strings.Join(strings.Fields(trimmed), " ")
 		}
 	}
 }
