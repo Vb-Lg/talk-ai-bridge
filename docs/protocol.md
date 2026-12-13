@@ -77,6 +77,20 @@ A chat message:
 Placeholders are expanded from `parameters`, prefixing `@` for `user`, `bot` and
 `guest` targets. Unknown placeholders are dropped rather than sent to the model.
 
+### `parameters` is an empty list, not an empty object
+
+Talk builds `content` with PHP's `json_encode`, and a PHP array without elements
+encodes as `[]`. A message that mentions nobody therefore looks like this:
+
+```json
+{"message":"hello","parameters":[]}
+```
+
+A decoder that requires an object map (`map[string]Parameter`) fails on that,
+loses the `message` field and leaves an empty prompt. This bridge accepts both
+`[]` and `{}`, and only trusts a content that really has a `message` key;
+anything else is passed through as text instead of being parsed away.
+
 Mentions are detected in two ways, because clients differ:
 
 1. a rich-object parameter whose `id` is `bots/bot-<sha1>` or whose `name` is the

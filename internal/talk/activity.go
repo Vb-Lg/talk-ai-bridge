@@ -1,6 +1,7 @@
 package talk
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -61,8 +62,43 @@ type Target struct {
 // Message is the decoded form of Object.Content, which Talk ships as a JSON
 // encoded string so placeholders can reference rich objects.
 type Message struct {
-	Message    string               `json:"message"`
-	Parameters map[string]Parameter `json:"parameters,omitempty"`
+	Message    string     `json:"message"`
+	Parameters Parameters `json:"parameters,omitempty"`
+
+	// raw marks a content that was not the documented JSON shape, so Text
+	// returns it verbatim instead of expanding placeholders in it.
+	raw bool
+}
+
+// Parameters is the rich object map of a message. Talk builds it with PHP's
+// json_encode, so a message without any rich object carries "parameters": []
+// rather than {}. Decoding that as a Go map fails and used to make the whole
+// message unreadable, so the empty array is accepted as "no parameters".
+type Parameters map[string]Parameter
+
+// UnmarshalJSON accepts {"name": {...}} and the empty array form.
+func (p *Parameters) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*p = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []json.RawMessage
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return fmt.Errorf("decode parameters: %w", err)
+		}
+		// Talk only sends [] here; anything else would have to be a malformed
+		// object list, which carries no usable names anyway.
+		*p = nil
+		return nil
+	}
+	var m map[string]Parameter
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return fmt.Errorf("decode parameters: %w", err)
+	}
+	*p = m
+	return nil
 }
 
 // Parameter is one rich object referenced by a {placeholder} in the message.
@@ -86,20 +122,37 @@ func Parse(body []byte) (*Payload, error) {
 	return &p, nil
 }
 
-// DecodeMessage decodes Object.Content. Talk may send plain text in unusual
-// cases, so a non-JSON content is treated as the message itself.
+// DecodeMessage decodes Object.Content, which is a JSON object with the message
+// text and its rich object parameters. A plain string, or anything else that
+// does not decode, is used verbatim: losing the text is worse than treating a
+// strange payload as text.
 func (p *Payload) DecodeMessage() Message {
-	if p.Object.Content == "" {
+	content := p.Object.Content
+	if content == "" {
 		return Message{}
 	}
-	var m Message
-	if err := json.Unmarshal([]byte(p.Object.Content), &m); err != nil {
-		return Message{Message: p.Object.Content}
+	trimmed := bytes.TrimSpace([]byte(content))
+
+	// Only trust the documented shape {"message": ..., "parameters": ...}.
+	// A JSON object without a "message" key is not something we understand,
+	// and dropping it would silently lose the text.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err == nil {
+		if _, ok := fields["message"]; ok {
+			var m Message
+			if err := json.Unmarshal(trimmed, &m); err != nil {
+				return Message{Message: content, raw: true}
+			}
+			return m
+		}
+		return Message{Message: content, raw: true}
 	}
-	if m.Message == "" {
-		m.Message = p.Object.Content
+
+	var plain string
+	if err := json.Unmarshal(trimmed, &plain); err == nil {
+		return Message{Message: plain}
 	}
-	return m
+	return Message{Message: content, raw: true}
 }
 
 // IsFromBot reports whether the activity was caused by an application rather
@@ -137,6 +190,9 @@ var placeholderRe = regexp.MustCompile(`\{([^{}\s]+)\}`)
 // parameters. Placeholders without a parameter are dropped, which keeps raw
 // tokens such as {mention-call1} out of the prompt.
 func (m Message) Text() string {
+	if m.raw {
+		return strings.Join(strings.Fields(m.Message), " ")
+	}
 	out := placeholderRe.ReplaceAllStringFunc(m.Message, func(match string) string {
 		key := strings.TrimSuffix(strings.TrimPrefix(match, "{"), "}")
 		param, ok := m.Parameters[key]

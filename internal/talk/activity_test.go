@@ -239,3 +239,42 @@ func TestMentionTargetsIgnoreCallLinks(t *testing.T) {
 		t.Fatalf("a call link must not look like a mention: %v", ids)
 	}
 }
+
+func TestDecodeMessageAcceptsEmptyParameterArray(t *testing.T) {
+	// Talk json_encodes an empty PHP array, so a message without mentions or
+	// rich objects carries "parameters": [] and must not lose its text.
+	p := &Payload{Object: Object{Content: `{"message":"hello","parameters":[]}`}}
+	message := p.DecodeMessage()
+	if message.Text() != "hello" {
+		t.Fatalf("Text() = %q, want %q", message.Text(), "hello")
+	}
+	if message.Message != "hello" {
+		t.Fatalf("Message = %q", message.Message)
+	}
+}
+
+func TestDecodeMessageKeepsPlaceholdersWithObjectParameters(t *testing.T) {
+	p := &Payload{Object: Object{Content: `{"message":"hi {mention-bot1}","parameters":{"mention-bot1":{"type":"bot","id":"bots/bot-1","name":"AI"}}}`}}
+	if got := p.DecodeMessage().Text(); got != "hi @AI" {
+		t.Fatalf("Text() = %q", got)
+	}
+}
+
+func TestDecodeMessageFallsBackToPlainText(t *testing.T) {
+	cases := []string{`hello world`, `"hello world"`, `not json at all`}
+	for _, content := range cases {
+		p := &Payload{Object: Object{Content: content}}
+		if got := p.DecodeMessage().Text(); got != "hello world" && got != "not json at all" {
+			t.Fatalf("content %q -> %q", content, got)
+		}
+	}
+}
+
+func TestDecodeMessageDoesNotSwallowJSONFallback(t *testing.T) {
+	// A content that is a JSON object but of an unexpected shape must not be
+	// eaten by the placeholder pattern and turn into an empty message.
+	p := &Payload{Object: Object{Content: `{"body":"hi"}`}}
+	if got := p.DecodeMessage().Text(); got == "" {
+		t.Fatal("unexpected JSON shape produced an empty message")
+	}
+}

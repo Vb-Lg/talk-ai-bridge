@@ -224,7 +224,8 @@ func (f *fixture) deliverWith(t *testing.T, body []byte, tweak func(http.Header)
 }
 
 func messagePayload(token, messageID, actorID, actorName, text string, mentioned bool) []byte {
-	content := map[string]any{"message": text}
+	// Talk always sends "parameters"; with no rich objects it is an empty list.
+	content := map[string]any{"message": text, "parameters": []any{}}
 	if mentioned {
 		content["parameters"] = map[string]any{
 			"mention-bot1": map[string]any{"type": "bot", "id": "bots/bot-test", "name": "AI"},
