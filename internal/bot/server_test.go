@@ -292,7 +292,7 @@ func TestUnmentionedMessageIsIgnored(t *testing.T) {
 	if posts := f.talk.messages(); len(posts) != 0 {
 		t.Fatalf("unexpected answer: %+v", posts)
 	}
-	if snapshot := f.srv.Stats(); snapshot.Ignored != 1 || snapshot.Queued != 0 {
+	if snapshot := f.srv.Stats(); snapshot.IgnoredNotAddressed != 1 || snapshot.Ignored != 1 || snapshot.Queued != 0 {
 		t.Fatalf("unexpected stats: %+v", snapshot)
 	}
 }
@@ -411,6 +411,121 @@ func TestAllTriggerAnswersEverything(t *testing.T) {
 
 	f.deliver(t, messagePayload("tok1", "1", "users/ada", "Ada", "no mention at all", false))
 	f.talk.waitForPosts(t, 1)
+}
+
+// activity builds a Create payload with an arbitrary object name, which is how
+// Talk distinguishes chat messages ("message") from system messages.
+func activity(token, messageID, objectName, actorID, actorType, text string) []byte {
+	content, _ := json.Marshal(map[string]any{"message": text})
+	payload := map[string]any{
+		"type":   "Create",
+		"actor":  map[string]any{"type": actorType, "id": actorID, "name": "Ada"},
+		"object": map[string]any{"type": "Note", "id": messageID, "name": objectName, "content": string(content), "mediaType": "text/markdown"},
+		"target": map[string]any{"type": "Collection", "id": token, "name": "Test room"},
+	}
+	body, _ := json.Marshal(payload)
+	return body
+}
+
+// With -trigger all every activity reaches the pipeline, so the ones that must
+// not be answered have to be filtered there: the bridge's own answer echoed
+// back, and Talk system messages such as "call started".
+func TestAllTriggerSkipsSystemAndSelfMessages(t *testing.T) {
+	model := &fakeModel{answer: "the only answer"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerAll })
+
+	f.deliver(t, activity("tok1", "1", "message", "users/ada", "Person", "hello there"))
+	f.talk.waitForPosts(t, 1)
+
+	// The posted answer comes back as an activity from an Application actor.
+	if status := f.deliver(t, activity("tok1", "2", "message", "bots/bot-test", "Application", "the only answer")); status != http.StatusOK {
+		t.Fatalf("self echo status = %d", status)
+	}
+	// System messages carry a name other than "message" and a text body.
+	if status := f.deliver(t, activity("tok1", "3", "call_started", "users/ada", "Person", "Call started")); status != http.StatusOK {
+		t.Fatalf("system message status = %d", status)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+
+	if posts := f.talk.messages(); len(posts) != 1 {
+		t.Fatalf("expected exactly one answer, got %d: %+v", len(posts), posts)
+	}
+	model.mu.Lock()
+	calls := len(model.requests)
+	model.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("model was called %d times, system or self message leaked through", calls)
+	}
+
+	snapshot := f.srv.Stats()
+	if snapshot.Answers != 1 {
+		t.Fatalf("answers = %d", snapshot.Answers)
+	}
+	if snapshot.Ignored != 0 {
+		t.Fatalf("ignored = %d: an answered message must not be counted as ignored", snapshot.Ignored)
+	}
+	if snapshot.FilteredSelf != 1 || snapshot.FilteredSystem != 1 {
+		t.Fatalf("filtered = self:%d system:%d events:%d",
+			snapshot.FilteredSelf, snapshot.FilteredSystem, snapshot.FilteredEvents)
+	}
+}
+
+// Webhooks without object.id used to share the dedupe key "token/", so every
+// message after the first in a room was dropped as a duplicate.
+func TestMessagesWithoutIDAreStillAnswered(t *testing.T) {
+	model := &fakeModel{answer: "answered"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerAll })
+
+	f.deliver(t, activity("tok1", "", "message", "users/ada", "Person", "first question"))
+	f.talk.waitForPosts(t, 1)
+	f.deliver(t, activity("tok1", "", "message", "users/ada", "Person", "second question"))
+	f.talk.waitForPosts(t, 2)
+
+	snapshot := f.srv.Stats()
+	if snapshot.Answers != 2 {
+		t.Fatalf("answers = %d, want 2", snapshot.Answers)
+	}
+	if snapshot.Ignored != 0 || snapshot.IgnoredDuplicate != 0 {
+		t.Fatalf("messages without an id must not be deduped: ignored=%d duplicate=%d",
+			snapshot.Ignored, snapshot.IgnoredDuplicate)
+	}
+}
+
+// A Create activity about a conversation (object is a Collection, not a Note)
+// is not a question, whatever the trigger mode is.
+func TestConversationLevelCreateIsFiltered(t *testing.T) {
+	model := &fakeModel{answer: "unused"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerAll })
+
+	body := []byte(`{"type":"Create","actor":{"type":"Person","id":"users/ada","name":"Ada"},"object":{"type":"Collection","id":"tok1","name":"Room"},"target":{"type":"Collection","id":"tok1","name":"Room"}}`)
+	f.deliver(t, body)
+	time.Sleep(150 * time.Millisecond)
+
+	if posts := f.talk.messages(); len(posts) != 0 {
+		t.Fatalf("unexpected answer to a conversation event: %+v", posts)
+	}
+	if snapshot := f.srv.Stats(); snapshot.FilteredSystem != 1 || snapshot.Ignored != 0 {
+		t.Fatalf("filtered_system = %d, ignored = %d", snapshot.FilteredSystem, snapshot.Ignored)
+	}
+}
+
+func TestAttachmentOnlyMessageCountsAsEmpty(t *testing.T) {
+	model := &fakeModel{answer: "unused"}
+	f := newFixture(t, model, func(c *config.Config) { c.Trigger = config.TriggerAll })
+
+	// An attachment-only message has an empty text body; Talk may send an empty
+	// object.name for those on older servers.
+	f.deliver(t, activity("tok1", "1", "", "users/ada", "Person", ""))
+	time.Sleep(150 * time.Millisecond)
+
+	if posts := f.talk.messages(); len(posts) != 0 {
+		t.Fatalf("unexpected answer to an empty message: %+v", posts)
+	}
+	snapshot := f.srv.Stats()
+	if snapshot.IgnoredEmpty != 1 || snapshot.Ignored != 1 || snapshot.FilteredSystem != 0 {
+		t.Fatalf("ignored=%d empty=%d system=%d", snapshot.Ignored, snapshot.IgnoredEmpty, snapshot.FilteredSystem)
+	}
 }
 
 func TestLongAnswerIsSplit(t *testing.T) {

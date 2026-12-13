@@ -191,6 +191,35 @@ curl -s localhost:8080/readyz         # secret and model client configured
 curl -s localhost:8080/stats | jq     # counters, tokens, average latency
 ```
 
+### Reading `/stats`
+
+`ignored` only counts **chat messages that were not answered**, so a healthy
+`-trigger all` room normally shows `ignored: 0`. Activities that were never a
+question are counted separately and are *not* part of `ignored`.
+
+| Field | Meaning |
+|---|---|
+| `webhooks` | activities received (all types) |
+| `queued` / `answers` / `chunks` | questions accepted, answers posted, messages posted |
+| `failures` / `llm_errors` / `post_errors` | failed answers, model failures, Talk API failures |
+| `prompt_tokens` / `completion_tokens` | token usage reported by the provider |
+| `avg_latency_ms` | mean model latency |
+| `ignored` | chat messages skipped; the sum of the four fields below |
+| `ignored_not_addressed` | trigger did not match (`mention` needs a mention, `prefix` needs the prefix) |
+| `ignored_empty` | nothing left after removing the mention, e.g. an attachment-only message |
+| `ignored_duplicate` | a retried webhook for a message already handled |
+| `ignored_malformed` | a message activity without a conversation token |
+| `filtered_self` | posted by an application, including the bridge's own answers |
+| `filtered_system` | Talk system messages: call started, user joined, conversation created, … |
+| `filtered_events` | reactions, joins, leaves and unknown activity types |
+
+Every skip is also logged with its reason, at `info` for anomalies and `debug`
+for the expected `not_addressed` case:
+
+```json
+{"level":"INFO","msg":"message skipped","reason":"duplicate","token":"abc","message":"42","actor":"users/ada"}
+```
+
 Run it as a service with [deploy/ntbot.service](deploy/ntbot.service):
 
 ```bash
@@ -217,6 +246,7 @@ network. Terminate TLS at your reverse proxy and forward to `127.0.0.1:8080`.
 | `400` when posting | the quoted `replyTo` message was deleted; the bridge retries once without the quote |
 | `413` in logs | `-max-reply-chars` above 32000 |
 | Answers lose context | `-context-turns 0`, a restart, or `-context-scope user` in a group room |
+| A message you sent was not answered | the log line `msg="message skipped"` names the reason; `/stats` breaks `ignored` down by cause |
 
 ---
 

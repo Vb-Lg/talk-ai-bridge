@@ -186,7 +186,8 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	case talk.TypeJoin:
 		s.handleJoin(payload, backend)
 	default:
-		s.stats.Ignored.Add(1)
+		// Reactions, joins, leaves and anything unknown: not a question.
+		s.stats.filter(&s.stats.FilteredEvents)
 		s.log.Debug("ignoring activity", "type", payload.Type, "token", payload.ConversationToken())
 	}
 
@@ -197,35 +198,42 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreate(payload *talk.Payload, backend string) int {
-	if payload.IsFromBot() {
-		s.stats.Ignored.Add(1)
-		s.log.Debug("ignoring message from an application", "actor", payload.Actor.ID)
-		return http.StatusOK
-	}
-	if s.cfg.BotID != "" && talk.SameActor(payload.Actor.ID, s.cfg.BotID) {
-		s.stats.Ignored.Add(1)
+	// The bridge's own answers come back as activities too. Answering them
+	// would loop, so they are counted separately from "not addressed" skips.
+	if payload.IsFromBot() || (s.cfg.BotID != "" && talk.SameActor(payload.Actor.ID, s.cfg.BotID)) {
+		s.stats.filter(&s.stats.FilteredSelf)
+		s.log.Info("message filtered", "reason", "self", "message", payload.Object.ID, "actor", payload.Actor.ID)
 		return http.StatusOK
 	}
 
 	token := payload.ConversationToken()
 	if token == "" {
-		s.stats.Ignored.Add(1)
+		s.stats.skip(&s.stats.IgnoredMalformed)
 		s.log.Warn("ignoring message without conversation token", "actor", payload.Actor.ID)
+		return http.StatusOK
+	}
+
+	// object.name is "message" for chat messages and a system identifier for
+	// everything else (call started, user joined, ...). Those carry no prompt
+	// and used to be counted as ignored messages.
+	if payload.IsSystemMessage() {
+		s.stats.filter(&s.stats.FilteredSystem)
+		s.log.Info("message filtered", "reason", "system", "token", token, "message", payload.Object.ID, "name", payload.Object.Name, "object", payload.Object.Type)
 		return http.StatusOK
 	}
 
 	message := payload.DecodeMessage()
 	text := message.Text()
 	if !s.addressed(message, text) {
-		s.stats.Ignored.Add(1)
-		s.log.Debug("message is not addressed to the bot", "token", token, "trigger", s.cfg.Trigger)
+		s.stats.skip(&s.stats.IgnoredNotAddressed)
+		s.log.Debug("message skipped", "reason", "not_addressed", "token", token, "message", payload.Object.ID, "trigger", s.cfg.Trigger)
 		return http.StatusOK
 	}
 
 	prompt := s.cleanPrompt(text)
 	if prompt == "" {
-		s.stats.Ignored.Add(1)
-		s.log.Debug("ignoring empty prompt after removing the mention", "token", token)
+		s.stats.skip(&s.stats.IgnoredEmpty)
+		s.log.Info("message skipped", "reason", "empty", "token", token, "message", payload.Object.ID, "actor", payload.Actor.ID, "raw", preview(text))
 		return http.StatusOK
 	}
 
@@ -233,9 +241,16 @@ func (s *Server) handleCreate(payload *talk.Payload, backend string) int {
 		prompt = truncateRunes(prompt, s.cfg.MaxInputChars)
 	}
 
-	if !s.dedupe.First(token + "/" + payload.Object.ID) {
-		s.stats.Ignored.Add(1)
-		s.log.Debug("duplicate webhook", "token", token, "message", payload.Object.ID)
+	// A missing message id used to key every message of a room onto the same
+	// entry, so only the first one was ever answered. Without an id there is
+	// nothing to dedupe on: answer, and accept the small risk of a duplicate
+	// answer if Talk retries.
+	if payload.Object.ID == "" {
+		s.log.Warn("webhook without a message id, duplicate protection is off for it",
+			"token", token, "actor", payload.Actor.ID)
+	} else if !s.dedupe.First(token + "/" + payload.Object.ID) {
+		s.stats.skip(&s.stats.IgnoredDuplicate)
+		s.log.Info("message skipped", "reason", "duplicate", "token", token, "message", payload.Object.ID, "actor", payload.Actor.ID)
 		return http.StatusOK
 	}
 
@@ -349,6 +364,16 @@ func readLimited(r *http.Request, limit int64) ([]byte, error) {
 		return nil, errBodyTooLarge
 	}
 	return body, nil
+}
+
+// preview shortens a message for a log line.
+func preview(s string) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= 80 {
+		return s
+	}
+	return string(runes[:80]) + "…"
 }
 
 func truncateRunes(s string, limit int) string {

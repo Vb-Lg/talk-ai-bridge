@@ -108,6 +108,21 @@ func (p *Payload) IsFromBot() bool {
 	return strings.EqualFold(p.Actor.Type, "Application") || strings.HasPrefix(p.Actor.ID, "bots/")
 }
 
+// SystemMessageName is the object.name every real chat message carries.
+const SystemMessageName = "message"
+
+// IsSystemMessage reports whether a Create activity is a Talk system message
+// (call started, user joined, name changed, ...) rather than a chat message.
+// Chat messages are Note objects whose name is "message"; an empty name is
+// documented for messages with attachments on old servers and still counts as
+// a message, but any other object type is not chat.
+func (p *Payload) IsSystemMessage() bool {
+	if p.Object.Type != "" && p.Object.Type != "Note" {
+		return true
+	}
+	return p.Object.Name != "" && p.Object.Name != SystemMessageName
+}
+
 // ConversationToken is the token replies must be posted to.
 func (p *Payload) ConversationToken() string {
 	if p.Target.ID != "" {
