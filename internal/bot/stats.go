@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"io"
 	"sync/atomic"
 	"time"
 )
@@ -78,7 +79,7 @@ func (s *Stats) snapshot() Snapshot {
 	}
 }
 
-func (s *Stats) WriteJSON(w interface{ Write([]byte) (int, error) }) error {
+func (s *Stats) WriteJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(s.snapshot())

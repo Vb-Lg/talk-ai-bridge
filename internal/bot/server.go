@@ -307,11 +307,8 @@ func (s *Server) addressed(message talk.Message, text string) bool {
 		return ok
 	default:
 		for _, param := range message.Parameters {
-			switch param.Type {
-			case "user", "bot", "guest":
-			default:
-				continue
-			}
+			// The exact actor id is decisive; the display name is a fallback
+			// for clients that send a mention without a matching id.
 			if s.cfg.BotID != "" && talk.SameActor(param.ID, s.cfg.BotID) {
 				return true
 			}

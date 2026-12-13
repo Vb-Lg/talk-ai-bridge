@@ -202,3 +202,40 @@ func TestSplitMessageSplitsLongWord(t *testing.T) {
 		}
 	}
 }
+
+func TestMentionRenderingDoesNotDependOnType(t *testing.T) {
+	cases := []struct {
+		name  string
+		param Parameter
+		key   string
+		want  string
+	}{
+		{"bot mention", Parameter{Type: "bot", ID: "bots/bot-1", Name: "AI"}, "mention-bot1", "ping @AI"},
+		{"user mention without type", Parameter{ID: "users/ada", Name: "Ada"}, "mention-user1", "ping @Ada"},
+		{"call link stays plain", Parameter{Type: "call", ID: "n3xt", Name: "world"}, "mention-call1", "ping world"},
+		{"file stays plain", Parameter{Type: "file", ID: "42", Name: "notes.pdf"}, "mention-file1", "ping notes.pdf"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Message{
+				Message:    "ping {" + tc.key + "}",
+				Parameters: map[string]Parameter{tc.key: tc.param},
+			}
+			if got := m.Text(); got != tc.want {
+				t.Fatalf("Text() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMentionTargetsIgnoreCallLinks(t *testing.T) {
+	m := Message{
+		Message: "{mention-call1}",
+		Parameters: map[string]Parameter{
+			"mention-call1": {Type: "call", ID: "room-token", Name: "world"},
+		},
+	}
+	if ids := m.MentionTargets(); len(ids) != 0 {
+		t.Fatalf("a call link must not look like a mention: %v", ids)
+	}
+}

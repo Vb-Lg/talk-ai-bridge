@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -138,9 +137,4 @@ func errorMessage(raw []byte, keys ...string) string {
 		}
 	}
 	return trimBody(raw)
-}
-
-// isContextError lets callers distinguish cancellation from provider failures.
-func isContextError(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

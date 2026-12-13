@@ -132,12 +132,10 @@ func (m Message) Text() string {
 		if name == "" {
 			return ""
 		}
-		switch param.Type {
-		case "user", "bot", "guest":
-			return "@" + name
-		default:
-			return name
+		if mentionRendersAsPerson(key, param.Type) {
+			return "@" + strings.TrimPrefix(name, "@")
 		}
+		return name
 	})
 	return strings.Join(strings.Fields(out), " ")
 }
@@ -146,16 +144,28 @@ func (m Message) Text() string {
 // Talk uses these for user and bot mentions picked from the mention menu.
 func (m Message) MentionTargets() []string {
 	var ids []string
-	for _, param := range m.Parameters {
+	for key, param := range m.Parameters {
 		if param.ID == "" {
 			continue
 		}
-		switch param.Type {
-		case "user", "bot", "guest":
+		if mentionRendersAsPerson(key, param.Type) {
 			ids = append(ids, param.ID)
 		}
 	}
 	return ids
+}
+
+// mentionRendersAsPerson decides whether a placeholder becomes "@Name" in the
+// expanded text. Talk prefixes every mention key with "mention-", including
+// calls and files, so the rich object type has to break the tie.
+func mentionRendersAsPerson(key, typ string) bool {
+	switch typ {
+	case "user", "bot", "guest":
+		return true
+	case "call", "file", "collection", "email", "geo-location", "audio", "video", "talk-attachment":
+		return false
+	}
+	return strings.HasPrefix(key, "mention-")
 }
 
 // MentionsAny reports whether one of the mention ids matches one of want.
