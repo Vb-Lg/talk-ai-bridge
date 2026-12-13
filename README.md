@@ -154,7 +154,10 @@ model never sees raw `{mention-…}` tokens.
 **Outbound** — the answer goes to
 `POST /ocs/v2.php/apps/spreed/api/v1/bot/{token}/message` with
 `X-Nextcloud-Talk-Bot-Random`, `X-Nextcloud-Talk-Bot-Signature` and
-`OCS-APIRequest: true`, `replyTo` set to the triggering message id.
+`OCS-APIRequest: true`, `replyTo` set to the triggering message id. The outbound
+signature covers the **message text** (reactions sign the emoji), not the JSON
+body — Talk verifies exactly that string, so a body signature is a 401. The bot
+needs the `response` feature for this call.
 
 The webhook is acknowledged with `200` immediately; the answer is never returned
 in the HTTP response, so a slow model cannot make Talk time out.
@@ -242,6 +245,7 @@ network. Terminate TLS at your reverse proxy and forward to `127.0.0.1:8080`.
 | Symptom | Cause |
 |---|---|
 | `401 invalid signature` in the log | `NC_TALK_BOT_SECRET` differs from the `occ` secret |
+| `failed to post answer ... 401` | the bot lacks the `response` feature: `occ talk:bot:state -f webhook -f response <bot-id> 1` (check with `occ talk:bot:list --output json`) |
 | The bot never answers | bot not enabled in the conversation, wrong URL, or trigger mode does not match (`mention` needs an actual `@AI` mention) |
 | `400` when posting | the quoted `replyTo` message was deleted; the bridge retries once without the quote |
 | `413` in logs | `-max-reply-chars` above 32000 |

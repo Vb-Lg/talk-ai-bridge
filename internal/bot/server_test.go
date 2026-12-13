@@ -42,7 +42,22 @@ func newFakeTalk(t *testing.T) *fakeTalkRecords {
 	f := &fakeTalkRecords{secret: testSecret}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		signed := talk.Sign(f.secret, r.Header.Get(talk.HeaderBotRandom), body) == r.Header.Get(talk.HeaderBotSignature)
+
+		var payload struct {
+			Message  string `json:"message"`
+			Reaction string `json:"reaction"`
+			ReplyTo  string `json:"replyTo"`
+			Silent   bool   `json:"silent"`
+		}
+		_ = json.Unmarshal(body, &payload)
+
+		// Talk signs the message text for /message and the emoji for
+		// /reaction, never the JSON body of the request.
+		signedValue := payload.Message
+		if strings.Contains(r.URL.Path, "/reaction/") {
+			signedValue = payload.Reaction
+		}
+		signed := talk.Sign(f.secret, r.Header.Get(talk.HeaderBotRandom), []byte(signedValue)) == r.Header.Get(talk.HeaderBotSignature)
 		if r.Header.Get("OCS-APIRequest") != "true" {
 			signed = false
 		}
@@ -52,12 +67,6 @@ func newFakeTalk(t *testing.T) *fakeTalkRecords {
 		case strings.Contains(r.URL.Path, "/reaction/"):
 			f.reactions = append(f.reactions, r.Method+" "+string(body))
 		case strings.HasSuffix(r.URL.Path, "/message"):
-			var payload struct {
-				Message string `json:"message"`
-				ReplyTo string `json:"replyTo"`
-				Silent  bool   `json:"silent"`
-			}
-			_ = json.Unmarshal(body, &payload)
 			f.posts = append(f.posts, postedMessage{
 				Token:   tokenFromPath(r.URL.Path),
 				Message: payload.Message,

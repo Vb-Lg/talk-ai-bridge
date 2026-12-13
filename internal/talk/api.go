@@ -15,7 +15,8 @@ import (
 const APIPath = "/ocs/v2.php/apps/spreed/api/v1"
 
 // Client posts messages and reactions back to Nextcloud Talk as the bot.
-// Requests are signed with the same shared secret that authenticates webhooks.
+// Requests are signed with the same shared secret that authenticates webhooks,
+// but signed over a different string: see do().
 type Client struct {
 	// BaseURL is the Nextcloud root, e.g. https://cloud.example.com. When it is
 	// empty the per-request URL from the webhook is used instead, which lets a
@@ -66,7 +67,8 @@ func (c *Client) PostMessage(ctx context.Context, backend, token, message string
 		body["referenceId"] = opts.ReferenceID
 	}
 	path := fmt.Sprintf("%s/bot/%s/message", APIPath, token)
-	return c.do(ctx, backend, http.MethodPost, path, body)
+	// Talk signs the message text, not the JSON body of this request.
+	return c.do(ctx, backend, http.MethodPost, path, message, body)
 }
 
 // AddReaction reacts to a message with a single emoji.
@@ -75,7 +77,7 @@ func (c *Client) AddReaction(ctx context.Context, backend, token, messageID, emo
 		return fmt.Errorf("reaction needs a message id and an emoji")
 	}
 	path := fmt.Sprintf("%s/bot/%s/reaction/%s", APIPath, token, messageID)
-	return c.do(ctx, backend, http.MethodPost, path, map[string]any{"reaction": emoji})
+	return c.do(ctx, backend, http.MethodPost, path, emoji, map[string]any{"reaction": emoji})
 }
 
 // RemoveReaction deletes a reaction previously added by the bot.
@@ -84,7 +86,7 @@ func (c *Client) RemoveReaction(ctx context.Context, backend, token, messageID, 
 		return fmt.Errorf("reaction needs a message id and an emoji")
 	}
 	path := fmt.Sprintf("%s/bot/%s/reaction/%s", APIPath, token, messageID)
-	return c.do(ctx, backend, http.MethodDelete, path, map[string]any{"reaction": emoji})
+	return c.do(ctx, backend, http.MethodDelete, path, emoji, map[string]any{"reaction": emoji})
 }
 
 // apiError carries the HTTP status and the OCS message of a failed call.
@@ -105,7 +107,20 @@ func StatusCode(err error) int {
 	return 0
 }
 
-func (c *Client) do(ctx context.Context, backend, method, path string, payload any) error {
+// do sends one signed API call.
+//
+// The signature covers a different string per direction, which the protocol
+// documentation describes loosely and which is easy to get wrong:
+//
+//	webhook (server -> bot): HMAC(secret, random + raw JSON body)
+//	sendMessage (bot -> server): HMAC(secret, random + message text)
+//	react / deleteReaction: HMAC(secret, random + emoji)
+//	ask-features: HMAC(secret, random + conversation token)
+//
+// Talk verifies the bot-to-server direction in BotController::getBotFromHeaders
+// by passing the message or reaction value to validateRequest, so signing the
+// JSON body produces a valid signature for nobody and answers 401.
+func (c *Client) do(ctx context.Context, backend, method, path, signed string, payload any) error {
 	base := c.BaseURL
 	if base == "" {
 		base = strings.TrimRight(backend, "/")
@@ -134,7 +149,7 @@ func (c *Client) do(ctx context.Context, backend, method, path string, payload a
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set(headerOCSAPIRequest, "true")
 	req.Header.Set(HeaderBotRandom, nonce)
-	req.Header.Set(HeaderBotSignature, Sign(c.Secret, nonce, body))
+	req.Header.Set(HeaderBotSignature, Sign(c.Secret, nonce, []byte(signed)))
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}

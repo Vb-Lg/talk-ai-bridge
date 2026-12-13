@@ -6,21 +6,34 @@ this bridge relies on, so the code can be read without the upstream docs open.
 
 ## Signature rule
 
-One formula, both directions:
+Both directions use the same key and the same shape:
 
 ```
-signature = lowercase_hex( HMAC-SHA256( secret, random || raw_request_body ) )
+signature = lowercase_hex( HMAC-SHA256( secret, random || signed_string ) )
 ```
 
-| Direction | Headers |
-|---|---|
-| Talk → bridge (webhook) | `X-Nextcloud-Talk-Random`, `X-Nextcloud-Talk-Signature`, `X-Nextcloud-Talk-Backend` |
-| bridge → Talk (API) | `X-Nextcloud-Talk-Bot-Random`, `X-Nextcloud-Talk-Bot-Signature`, `OCS-APIRequest: true` |
+but **`signed_string` is not the same thing in both directions**, and the docs
+only say "the request body" for one of them:
 
-Comparison is constant time (`hmac.Equal`), and the whole raw body is signed, so
-the body must be read before decoding. `X-Nextcloud-Talk-Backend` carries the
-base URL of the sending server; the bridge uses it when `NC_TALK_BASE_URL` is
-empty, which lets one instance serve several Nextcloud servers.
+| Direction | `signed_string` | Headers |
+|---|---|---|
+| Talk → bridge (webhook) | the raw JSON body | `X-Nextcloud-Talk-Random`, `X-Nextcloud-Talk-Signature`, `X-Nextcloud-Talk-Backend` |
+| bridge → Talk, `POST /bot/{token}/message` | the **message text** | `X-Nextcloud-Talk-Bot-Random`, `X-Nextcloud-Talk-Bot-Signature`, `OCS-APIRequest: true` |
+| bridge → Talk, `POST`/`DELETE /bot/{token}/reaction/{id}` | the **emoji** | same |
+| bridge → Talk, `POST /bot/ask-features` | the **conversation token** | same |
+
+`BotController::sendMessage()` calls
+`getBotOrErrorResponse($token, $message)` and forwards `$message` to
+`ChecksumVerificationService::validateRequest()`, so the JSON body — with
+`replyTo`, `silent`, `referenceId` — is *not* covered by the signature. Signing
+the body produces a request that authenticates as no bot and answers
+**401**. The official bash sample signs `${RANDOM_HEADER}${MESSAGE}`, which is
+the message text, confirming the asymmetry.
+
+Comparison is constant time (`hmac.Equal`), and the inbound body must be read
+before decoding. `X-Nextcloud-Talk-Backend` carries the base URL of the sending
+server; the bridge uses it when `NC_TALK_BASE_URL` is empty, which lets one
+instance serve several Nextcloud servers.
 
 The shared secret is constrained by Talk to **40-128 characters**; generate one
 with `openssl rand -hex 32`.
@@ -115,7 +128,7 @@ raises the OCS message as the error text.
 |---|---|
 | `201` | message created |
 | `400` | invalid `replyTo` or empty message (the bridge retries once without the quote) |
-| `401` | bot not verified for this conversation |
+| `401` | signature over the message text did not match, or the bot lacks the `response` feature |
 | `404` | conversation or message not found |
 | `413` | message above 32000 characters — hence chunking |
 | `429` | too many `401`s, so the bot is rate limited |
