@@ -191,6 +191,22 @@ func newFixture(t *testing.T, model *fakeModel, tweak func(*config.Config)) *fix
 	return &fixture{server: httpServer, cfg: cfg, model: model, talk: fake, srv: srv}
 }
 
+// waitFor polls the live counters; the answer counter is incremented after the
+// last chunk is posted, so reading it right after a post is racy.
+func (f *fixture) waitFor(t *testing.T, what string, cond func(Snapshot) bool) Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if snapshot := f.srv.Stats(); cond(snapshot) {
+			return snapshot
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snapshot := f.srv.Stats()
+	t.Fatalf("timed out waiting for %s: %+v", what, snapshot)
+	return snapshot
+}
+
 // deliver posts a signed webhook and returns the HTTP status.
 func (f *fixture) deliver(t *testing.T, body []byte) int {
 	t.Helper()
@@ -278,6 +294,84 @@ func TestMentionTriggersAnswer(t *testing.T) {
 	if !strings.Contains(request.System, "Test room") {
 		t.Fatalf("system prompt lacks the room name: %q", request.System)
 	}
+}
+
+// mentionPayload lets a test control the mention parameter Talk would send.
+func mentionPayload(token, messageID, paramType, paramName, paramID, text string) []byte {
+	content := map[string]any{
+		"message": text,
+		"parameters": map[string]any{
+			"mention-bot1": map[string]any{"type": paramType, "id": paramID, "name": paramName},
+		},
+	}
+	encoded, _ := json.Marshal(content)
+	payload := map[string]any{
+		"type":   "Create",
+		"actor":  map[string]any{"type": "Person", "id": "users/ada", "name": "Ada"},
+		"object": map[string]any{"type": "Note", "id": messageID, "name": "message", "content": string(encoded), "mediaType": "text/markdown"},
+		"target": map[string]any{"type": "Collection", "id": token, "name": "Test room"},
+	}
+	body, _ := json.Marshal(payload)
+	return body
+}
+
+// A bridge started without a name or id must still answer bot mentions,
+// instead of silently ignoring every message.
+func TestMentionFallbackWithoutConfiguredIdentity(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "answered anyway"}, func(c *config.Config) {
+		c.BotName = ""
+		c.BotID = ""
+		c.Trigger = config.TriggerMention
+	})
+
+	f.deliver(t, mentionPayload("tok1", "1", "bot", "DeepSeek Flash", "bots/bot-unknown", "{mention-bot1} hi"))
+	posts := f.talk.waitForPosts(t, 1)
+	if posts[0].Message != "answered anyway" {
+		t.Fatalf("answer = %q", posts[0].Message)
+	}
+	if snapshot := f.srv.Stats(); snapshot.Ignored != 0 {
+		t.Fatalf("ignored = %d, want 0", snapshot.Ignored)
+	}
+}
+
+// The display name configured by an administrator rarely matches the spelling
+// a client uses in the mention parameter.
+func TestMentionMatchesNameWithDifferentSpelling(t *testing.T) {
+	model := &fakeModel{answer: "matched"}
+	f := newFixture(t, model, func(c *config.Config) {
+		c.BotName = "DeepSeek Flash"
+		c.BotID = ""
+		c.Trigger = config.TriggerMention
+	})
+
+	f.deliver(t, mentionPayload("tok1", "1", "user", "deepseek-flash", "", "{mention-bot1} hi"))
+	f.talk.waitForPosts(t, 1)
+
+	request, _ := model.lastRequest()
+	if request.Messages[0].Content != "Ada: hi" {
+		t.Fatalf("prompt = %q, mention was not stripped", request.Messages[0].Content)
+	}
+}
+
+// Talk sends the bot's own name in the Join activity; with no configured name
+// the bridge adopts it so later mentions match exactly.
+func TestJoinTeachesTheBotItsName(t *testing.T) {
+	f := newFixture(t, &fakeModel{answer: "after join"}, func(c *config.Config) {
+		c.BotName = ""
+		c.BotID = ""
+		c.Greeting = ""
+	})
+
+	join := []byte(`{"type":"Join","actor":{"type":"Application","id":"bots/bot-xyz","name":"DeepSeek Flash"},"object":{"type":"Collection","id":"tok1","name":"Room"}}`)
+	f.deliver(t, join)
+	time.Sleep(50 * time.Millisecond)
+
+	if name := f.srv.displayName(); name != "DeepSeek Flash" {
+		t.Fatalf("display name = %q, want the name from the join activity", name)
+	}
+
+	f.deliver(t, mentionPayload("tok1", "2", "user", "DeepSeek Flash", "", "{mention-bot1} hi"))
+	f.talk.waitForPosts(t, 1)
 }
 
 func TestUnmentionedMessageIsIgnored(t *testing.T) {
@@ -482,10 +576,7 @@ func TestMessagesWithoutIDAreStillAnswered(t *testing.T) {
 	f.deliver(t, activity("tok1", "", "message", "users/ada", "Person", "second question"))
 	f.talk.waitForPosts(t, 2)
 
-	snapshot := f.srv.Stats()
-	if snapshot.Answers != 2 {
-		t.Fatalf("answers = %d, want 2", snapshot.Answers)
-	}
+	snapshot := f.waitFor(t, "two answers", func(s Snapshot) bool { return s.Answers == 2 })
 	if snapshot.Ignored != 0 || snapshot.IgnoredDuplicate != 0 {
 		t.Fatalf("messages without an id must not be deduped: ignored=%d duplicate=%d",
 			snapshot.Ignored, snapshot.IgnoredDuplicate)

@@ -115,6 +115,13 @@ the environment, the environment wins over the built-in default.
 The mention text is removed before the prompt is sent, so the model does not see
 `@AI` as part of the question.
 
+Mention matching ignores case, spaces and punctuation, so `DeepSeek Flash`,
+`deepseek-flash` and a typed `@deepseek-flash` all match. The bridge also learns
+its own display name from the `Join` activity. If neither `NC_TALK_BOT_NAME` nor
+`NC_TALK_BOT_ID` is set it answers mentions of any bot and warns at startup;
+a bot mention that does not match a configured name is logged as
+`bot mention did not match this bot` with both spellings.
+
 ### Providers
 
 Any endpoint implementing one of the two wire formats works. `AI_BASE_URL` may
@@ -247,6 +254,7 @@ network. Terminate TLS at your reverse proxy and forward to `127.0.0.1:8080`.
 | `413` in logs | `-max-reply-chars` above 32000 |
 | Answers lose context | `-context-turns 0`, a restart, or `-context-scope user` in a group room |
 | A message you sent was not answered | the log line `msg="message skipped"` names the reason; `/stats` breaks `ignored` down by cause |
+| `/stats` shows `ignored_not_addressed` | the mention did not match: the log warns `bot mention did not match this bot` with `configured_name` and `mentioned`, so set `NC_TALK_BOT_NAME` to the name used in Talk |
 
 ---
 

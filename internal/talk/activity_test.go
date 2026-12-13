@@ -239,3 +239,53 @@ func TestMentionTargetsIgnoreCallLinks(t *testing.T) {
 		t.Fatalf("a call link must not look like a mention: %v", ids)
 	}
 }
+
+func TestSameNameIgnoresSpelling(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"DeepSeek Flash", "deepseek-flash", true},
+		{"DeepSeek_Flash", "deepseekflash", true},
+		{"AI", "ai", true},
+		{"AI", "AI2", false},
+		{"", "AI", false},
+		{"安妮", "安妮", true},
+	}
+	for _, tc := range cases {
+		if got := SameName(tc.a, tc.b); got != tc.want {
+			t.Errorf("SameName(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestMentionsNameWithDifferentSpelling(t *testing.T) {
+	cases := []struct {
+		text, name string
+		want       bool
+	}{
+		{"@deepseek-flash hi", "DeepSeek Flash", true},
+		{"@DeepSeek Flash hi", "deepseek-flash", true},
+		{"hello @DeepSeek-Flash", "DeepSeek Flash", true},
+		{"@DeepSeekFlash2 hi", "DeepSeek Flash", false},
+	}
+	for _, tc := range cases {
+		if got := MentionsName(tc.text, tc.name); got != tc.want {
+			t.Errorf("MentionsName(%q, %q) = %v, want %v", tc.text, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestStripMentionsWithDifferentSpelling(t *testing.T) {
+	cases := []struct{ text, name, want string }{
+		{"@deepseek-flash hi there", "DeepSeek Flash", "hi there"},
+		{"hi there @DeepSeek Flash", "deepseek-flash", "hi there"},
+		{"@deepseek-flash", "DeepSeek Flash", ""},
+		{"no mention", "DeepSeek Flash", "no mention"},
+	}
+	for _, tc := range cases {
+		if got := StripMentions(tc.text, tc.name); got != tc.want {
+			t.Errorf("StripMentions(%q, %q) = %q, want %q", tc.text, tc.name, got, tc.want)
+		}
+	}
+}

@@ -42,6 +42,11 @@ type Server struct {
 	dedupe *dedupe
 	jobs   chan job
 	wg     sync.WaitGroup
+
+	// botName is normally the configured name, but it is learned from the
+	// Join activity when the configuration leaves it empty.
+	nameMu  sync.RWMutex
+	botName string
 }
 
 // New wires a server. model may be nil in tests that only exercise webhooks.
@@ -53,15 +58,38 @@ func New(cfg *config.Config, model llm.Client, talkClient *talk.Client, log *slo
 		talkClient = talk.NewClient(cfg.TalkBaseURL, cfg.Secret)
 	}
 	return &Server{
-		cfg:    cfg,
-		model:  model,
-		talk:   talkClient,
-		log:    log,
-		hist:   NewHistory(cfg.TTL, cfg.Turns),
-		stats:  newStats(),
-		locks:  &keyedMutex{},
-		dedupe: newDedupe(10*time.Minute, 10000),
-		jobs:   make(chan job, queueDepth),
+		cfg:     cfg,
+		model:   model,
+		talk:    talkClient,
+		log:     log,
+		hist:    NewHistory(cfg.TTL, cfg.Turns),
+		stats:   newStats(),
+		locks:   &keyedMutex{},
+		dedupe:  newDedupe(10*time.Minute, 10000),
+		jobs:    make(chan job, queueDepth),
+		botName: cfg.BotName,
+	}
+}
+
+// displayName is the name mentions are matched against.
+func (s *Server) displayName() string {
+	s.nameMu.RLock()
+	defer s.nameMu.RUnlock()
+	return s.botName
+}
+
+// learnName adopts the bot's own display name from a Join activity, which is
+// the only place Talk tells the bridge who it is.
+func (s *Server) learnName(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.nameMu.Lock()
+	defer s.nameMu.Unlock()
+	if s.botName == "" {
+		s.botName = name
+		s.log.Info("learned the bot display name from the join activity", "name", name)
 	}
 }
 
@@ -226,7 +254,21 @@ func (s *Server) handleCreate(payload *talk.Payload, backend string) int {
 	text := message.Text()
 	if !s.addressed(message, text) {
 		s.stats.skip(&s.stats.IgnoredNotAddressed)
-		s.log.Debug("message skipped", "reason", "not_addressed", "token", token, "message", payload.Object.ID, "trigger", s.cfg.Trigger)
+		if mentioned := mentionedNames(message); len(mentioned) > 0 {
+			// Someone mentioned a bot, but it was not this bot: name mismatch
+			// or a missing NC_TALK_BOT_NAME is the usual cause.
+			s.log.Warn("bot mention did not match this bot",
+				"reason", "not_addressed",
+				"token", token,
+				"message", payload.Object.ID,
+				"trigger", s.cfg.Trigger,
+				"configured_name", s.displayName(),
+				"configured_id", s.cfg.BotID,
+				"mentioned", mentioned,
+				"text", preview(text))
+		} else {
+			s.log.Debug("message skipped", "reason", "not_addressed", "token", token, "message", payload.Object.ID, "trigger", s.cfg.Trigger)
+		}
 		return http.StatusOK
 	}
 
@@ -296,6 +338,9 @@ func (s *Server) postBusyNotice(j job) {
 }
 
 func (s *Server) handleJoin(payload *talk.Payload, backend string) {
+	if payload.IsFromBot() {
+		s.learnName(payload.Actor.Name)
+	}
 	token := payload.ConversationToken()
 	s.log.Info("bot added to conversation", "token", token, "name", payload.Target.Name)
 	if s.cfg.Greeting == "" || token == "" {
@@ -317,27 +362,34 @@ func (s *Server) addressed(message talk.Message, text string) bool {
 	case config.TriggerAll:
 		return true
 	case config.TriggerPrefix:
-		withoutMention := talk.StripMentions(text, s.cfg.BotName)
+		withoutMention := talk.StripMentions(text, s.displayName())
 		_, ok := talk.StripPrefix(withoutMention, s.cfg.Prefix)
 		return ok
 	default:
+		name := s.displayName()
 		for _, param := range message.Parameters {
 			// The exact actor id is decisive; the display name is a fallback
 			// for clients that send a mention without a matching id.
 			if s.cfg.BotID != "" && talk.SameActor(param.ID, s.cfg.BotID) {
 				return true
 			}
-			if s.cfg.BotName != "" && strings.EqualFold(strings.TrimSpace(param.Name), s.cfg.BotName) {
+			if name != "" && talk.SameName(param.Name, name) {
+				return true
+			}
+			// With no identity configured at all, a mention of any bot is the
+			// best guess available - without this a name-less setup would
+			// silently ignore every message.
+			if name == "" && s.cfg.BotID == "" && param.Type == "bot" {
 				return true
 			}
 		}
-		return s.cfg.BotName != "" && talk.MentionsName(text, s.cfg.BotName)
+		return name != "" && talk.MentionsName(text, name)
 	}
 }
 
 // cleanPrompt removes the addressing noise so the model sees only the question.
 func (s *Server) cleanPrompt(text string) string {
-	out := talk.StripMentions(text, s.cfg.BotName)
+	out := talk.StripMentions(text, s.displayName())
 	if s.cfg.Trigger == config.TriggerPrefix {
 		if rest, ok := talk.StripPrefix(out, s.cfg.Prefix); ok {
 			out = rest
@@ -353,6 +405,22 @@ func (s *Server) attribute(payload *talk.Payload, prompt string) string {
 		return prompt
 	}
 	return payload.Actor.Name + ": " + prompt
+}
+
+// mentionedNames lists the bot/user names a message mentions, for log lines.
+func mentionedNames(message talk.Message) []string {
+	var names []string
+	for _, param := range message.Parameters {
+		if param.Type != "bot" {
+			continue
+		}
+		if param.Name != "" {
+			names = append(names, param.Name)
+		} else if param.ID != "" {
+			names = append(names, param.ID)
+		}
+	}
+	return names
 }
 
 func readLimited(r *http.Request, limit int64) ([]byte, error) {
